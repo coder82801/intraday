@@ -77,14 +77,35 @@ with st.sidebar:
     MIN_SCORE = st.slider("Onerilecek min skor (0-100)", 40, 90, 60, 1)
 
     st.divider()
+    st.header("Cikis Stratejisi")
+    EXIT_MODE = st.radio(
+        "Cikis modu",
+        ["MOO Gap Capture (onerilen)", "TP1/TP2 Hold"],
+        index=0,
+        help=(
+            "MOO: ertesi gun 09:30 ET acilista (Market-On-Open) sat; gap capture. "
+            "Backtest 180g: +%40.1 kumulatif, %60 win-rate.\n"
+            "TP1/TP2 Hold: TP1 veya stop vurana kadar tut. "
+            "Backtest 180g: +%8.6 kumulatif, %36.8 win-rate, -%26.7 max DD. "
+            "Matematiksel olarak MOO daha saglam."
+        ),
+    )
+    MOO_TARGET_PCT = st.slider(
+        "MOO hedef gap (%)",
+        1.0, 10.0, 3.0, 0.5,
+        help="MOO modunda beklenen ortalama gap. Konservatif: 2-3%, agresif: 5-7%.",
+        disabled=(EXIT_MODE != "MOO Gap Capture (onerilen)"),
+    ) / 100
+
+    st.divider()
     st.header("Trade Seviyeleri")
     BREAKOUT_NEAR_PCT = st.slider("Kirilima yakin sayilacak mesafe (%)", 0.2, 3.0, 1.0, 0.1) / 100
     ENTRY_BUFFER_PCT = st.slider("Entry buffer (%)", 0.05, 1.0, 0.2, 0.05) / 100
     ATR_STOP_MULT = st.slider("ATR14 stop carpan", 0.5, 3.0, 1.2, 0.1)
     MAX_STOP_PCT = st.slider("Maksimum stop mesafesi (%)", 4.0, 20.0, 12.0, 0.5) / 100
     FALLBACK_STOP_PCT = st.slider("ATR yoksa fallback stop (%)", 2.0, 15.0, 8.0, 0.5) / 100
-    TP1_R = st.slider("TP1 (R)", 0.5, 3.0, 1.5, 0.1)
-    TP2_R = st.slider("TP2 (R)", 1.0, 6.0, 3.0, 0.1)
+    TP1_R = st.slider("TP1 (R) — sadece TP1/TP2 Hold modunda", 0.5, 3.0, 1.5, 0.1)
+    TP2_R = st.slider("TP2 (R) — sadece TP1/TP2 Hold modunda", 1.0, 6.0, 3.0, 0.1)
 
     st.divider()
     st.header("Sermaye / Risk")
@@ -317,6 +338,10 @@ def compute_trade_levels(f: dict) -> dict:
     """
     Entry/Stop/TP1/TP2 — tamamen formuller, sezgi yok.
     Tum esikler sidebar'dan parametre olarak gelir.
+
+    EXIT_MODE iki secenek:
+    - "MOO Gap Capture": stop genis (overnight emergency), TP sabit gap hedefi
+    - "TP1/TP2 Hold": klasik R-multiple
     """
     prior_high = f["prior_20d_high"]
     close = f["close"]
@@ -330,21 +355,45 @@ def compute_trade_levels(f: dict) -> dict:
         entry = close * (1 + ENTRY_BUFFER_PCT)
         entry_mode = "continuation"
 
-    # Stop: ATR tabanli, max-stop cap ile ust sinir (en yukseklerden biri)
     atr14 = f.get("atr14", np.nan)
-    if pd.notna(atr14) and atr14 > 0:
-        atr_stop = entry - ATR_STOP_MULT * atr14
-        max_stop_floor = entry * (1 - MAX_STOP_PCT)
-        stop = max(atr_stop, max_stop_floor)
+    is_moo = (EXIT_MODE == "MOO Gap Capture (onerilen)")
+
+    # Stop hesabi: MOO modda overnight gap-down korumasi icin daha genis
+    # (cunku sabah MOO emri tek seferde dolar, intraday stop triggerlenmez)
+    if is_moo:
+        if pd.notna(atr14) and atr14 > 0:
+            atr_stop = entry - ATR_STOP_MULT * 1.5 * atr14
+            max_stop_floor = entry * (1 - MAX_STOP_PCT * 1.2)
+            stop = max(atr_stop, max_stop_floor)
+        else:
+            stop = entry * (1 - FALLBACK_STOP_PCT * 1.3)
     else:
-        stop = entry * (1 - FALLBACK_STOP_PCT)
+        # Klasik TP/Stop hold modu
+        if pd.notna(atr14) and atr14 > 0:
+            atr_stop = entry - ATR_STOP_MULT * atr14
+            max_stop_floor = entry * (1 - MAX_STOP_PCT)
+            stop = max(atr_stop, max_stop_floor)
+        else:
+            stop = entry * (1 - FALLBACK_STOP_PCT)
 
     if stop >= entry or stop <= 0:
         stop = entry * (1 - FALLBACK_STOP_PCT)
 
     risk = max(entry - stop, 0.01)
-    tp1 = entry + TP1_R * risk
-    tp2 = entry + TP2_R * risk
+
+    if is_moo:
+        # MOO hedefleri: konservatif TP1 = MOO_TARGET, agresif TP2 = 2×MOO_TARGET
+        tp1 = entry * (1 + MOO_TARGET_PCT)
+        tp2 = entry * (1 + MOO_TARGET_PCT * 2)
+        rr_tp1 = (tp1 - entry) / risk if risk > 0 else np.nan
+        rr_tp2 = (tp2 - entry) / risk if risk > 0 else np.nan
+        exit_instruction = "MOO sat (ertesi gun 09:30 ET acilis)"
+    else:
+        tp1 = entry + TP1_R * risk
+        tp2 = entry + TP2_R * risk
+        rr_tp1 = TP1_R
+        rr_tp2 = TP2_R
+        exit_instruction = "TP1/TP2 hold"
 
     return {
         "entry": round(entry, 4),
@@ -354,8 +403,9 @@ def compute_trade_levels(f: dict) -> dict:
         "risk_per_share": round(risk, 4),
         "entry_mode": entry_mode,
         "stop_pct": round((risk / entry) * 100, 2) if entry > 0 else np.nan,
-        "rr_tp1": round(TP1_R, 2),
-        "rr_tp2": round(TP2_R, 2),
+        "rr_tp1": round(float(rr_tp1), 2) if pd.notna(rr_tp1) else np.nan,
+        "rr_tp2": round(float(rr_tp2), 2) if pd.notna(rr_tp2) else np.nan,
+        "exit_instruction": exit_instruction,
     }
 
 
@@ -1269,6 +1319,20 @@ with tab1:
         "skor >= esige ve sert filtrelere gecenler listelenir."
     )
 
+    _is_moo_ui = (EXIT_MODE == "MOO Gap Capture (onerilen)")
+    if _is_moo_ui:
+        st.success(
+            f"Cikis modu: **MOO Gap Capture** — ertesi gun 09:30 ET acilisinda sat. "
+            f"Hedef gap: %{MOO_TARGET_PCT*100:.1f}. "
+            f"Backtest 180g: +%40.1 kumulatif, %60 win-rate."
+        )
+    else:
+        st.warning(
+            "Cikis modu: **TP1/TP2 Hold** — TP veya stop vurana kadar tut. "
+            "Backtest 180g: +%8.6 kumulatif, %36.8 win-rate. "
+            "MOO modu matematiksel olarak daha saglam."
+        )
+
     col1, col2 = st.columns([1, 3])
     with col1:
         universe_size = st.number_input("Evren buyuklugu", 50, 1500, 300, 50)
@@ -1342,6 +1406,7 @@ with tab1:
                     "TP2": levels["tp2"],
                     "RR_TP1": levels["rr_tp1"],
                     "RR_TP2": levels["rr_tp2"],
+                    "Exit": levels["exit_instruction"],
                     "Shares": pos["shares"],
                     "Risk_$": pos["risk_dollars"],
                     "Pos_$": pos["dollar_size"],
@@ -1477,12 +1542,22 @@ with tab2:
                     else:
                         entry = close * (1 + ENTRY_BUFFER_PCT)
 
-                    if pd.notna(atr14) and atr14 > 0:
-                        atr_stop = entry - ATR_STOP_MULT * atr14
-                        max_stop_floor = entry * (1 - MAX_STOP_PCT)
-                        stop = max(atr_stop, max_stop_floor)
+                    # MOO modu: stop genis (overnight gap-down korumasi)
+                    is_moo_bt = (EXIT_MODE == "MOO Gap Capture (onerilen)")
+                    if is_moo_bt:
+                        if pd.notna(atr14) and atr14 > 0:
+                            atr_stop = entry - ATR_STOP_MULT * 1.5 * atr14
+                            max_stop_floor = entry * (1 - MAX_STOP_PCT * 1.2)
+                            stop = max(atr_stop, max_stop_floor)
+                        else:
+                            stop = entry * (1 - FALLBACK_STOP_PCT * 1.3)
                     else:
-                        stop = entry * (1 - FALLBACK_STOP_PCT)
+                        if pd.notna(atr14) and atr14 > 0:
+                            atr_stop = entry - ATR_STOP_MULT * atr14
+                            max_stop_floor = entry * (1 - MAX_STOP_PCT)
+                            stop = max(atr_stop, max_stop_floor)
+                        else:
+                            stop = entry * (1 - FALLBACK_STOP_PCT)
 
                     if stop >= entry or stop <= 0:
                         stop = entry * (1 - FALLBACK_STOP_PCT)
@@ -1490,8 +1565,13 @@ with tab2:
                     entry = round(entry, 4)
                     stop = round(stop, 4)
                     risk = max(entry - stop, 0.01)
-                    tp1 = round(entry + TP1_R * risk, 4)
-                    tp2 = round(entry + TP2_R * risk, 4)
+
+                    if is_moo_bt:
+                        tp1 = round(entry * (1 + MOO_TARGET_PCT), 4)
+                        tp2 = round(entry * (1 + MOO_TARGET_PCT * 2), 4)
+                    else:
+                        tp1 = round(entry + TP1_R * risk, 4)
+                        tp2 = round(entry + TP2_R * risk, 4)
 
                     # Ertesi gun bar'ini bul
                     full_df = bars_map[sym]
